@@ -16,16 +16,20 @@
 #   * Renames a file to the upstream asset name when the content is identical and
 #     only the name is wrong, and rewrites .desktop Exec paths and symlinks so
 #     launchers keep working.
+#   * Ends every run by checking the desktop launch menu against the folder: no
+#     AppImage without an entry, no entry pointing at a file that is gone, no
+#     app listed twice. --fix-menu repairs what it finds.
 #
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 PROG="${0##*/}"
 
 APP_DIR="${APPIMAGE_DIR:-$HOME/Applications}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/appimage-updater"
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/appimage-updater/repos.conf"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 ARCH_TAG="$(uname -m)"
 
 DRY_RUN=0
@@ -36,8 +40,10 @@ FORCE=0
 NOTIFY=0
 VERBOSE=0
 KEEP_BACKUPS=2
+MENU_CHECK=1
+FIX_MENU=0
 
-n_updated=0 n_renamed=0 n_current=0 n_skipped=0 n_failed=0 n_would=0
+n_updated=0 n_renamed=0 n_current=0 n_skipped=0 n_failed=0 n_would=0 n_menu=0
 RESULTS=()
 declare -A RELEASE_CACHE=()
 
@@ -73,6 +79,10 @@ Options:
       --notify       Send a desktop notification with the summary
       --desktop-dir DIR
                      Where .desktop files live (default: ~/.local/share/applications)
+      --no-menu-check
+                     Skip the launch menu check that runs at the end
+      --fix-menu     Repair the launch menu: drop stale and duplicate entries,
+                     and add entries for AppImages the menu is missing
   -v, --verbose      Show API and download details
   -h, --help         This help
       --version      Print version
@@ -93,7 +103,13 @@ tried for it once.
 Files are verified against GitHub's SHA-256 digest when available, and replaced
 atomically. Renames also update matching .desktop entries and symlinks.
 
-Exit status: 0 success, 1 failure, or with --check, 1 when updates are available.
+Every run ends with a launch menu check: it reports AppImages with no .desktop
+entry, entries left pointing at files that no longer exist, the same app listed
+twice, and entries whose icon is missing. --fix-menu repairs all four, keeping
+the files it removes under $STATE_DIR/backups/menu-<run>/.
+
+Exit status: 0 success, 1 on failure, with --check also 1 when updates are
+available, and 1 when the launch menu does not match the folder.
 EOF
 }
 
@@ -182,6 +198,10 @@ known_repo() {
     eglantine-*.AppImage)      echo "Eglantine-Community/Eglantine|eglantine-linux-*-x86_64.AppImage|latest" ;;
     lichii-*.AppImage)         echo "zortos293/Lichii|lichii-linux-*-x86_64.AppImage|latest" ;;
     OpenBurn-*.AppImage)       echo "SJLS27/openburn|OpenBurn-*.AppImage|latest" ;;
+    # Recent nightly builds of OpenTubeX ship without any update information at
+    # all, so keep the source the app itself used to declare — nightlies
+    # included, which is what that project publishes.
+    opentubex-*.AppImage)      echo "OpenTubeX/OpenTubeX|opentubex-*-amd64.AppImage|latest-all" ;;
     DevsFTP-*.AppImage)        echo "url|https://devsftp.com/download/download.php?file=linux-appimage" ;;
     UpNote*.AppImage)          echo "url|https://download.getupnote.com/app/UpNote.AppImage" ;;
     # The self-update metadata points at git.notrexed.dev, which is often down;
@@ -655,6 +675,317 @@ try_mapped_instead() { # file failed-spec
   dispatch_mapped "$file" "$mapped"
 }
 
+# ---------------------------------------------------------------- launch menu
+#
+# A folder of AppImages is only half of a desktop menu: each one needs a
+# .desktop entry pointing at it. Entries go stale when a file is renamed, and
+# background integrators (appimagekit, appimaged, appimage-integrator) create a
+# second entry per app, or delete theirs by name when a file is replaced. So
+# every run finishes by checking that the menu and the folder agree.
+
+extract_appimage() { # appimage -> prints a temp dir containing squashfs-root/
+  local ai=$1 tmp
+  tmp=$(mktemp -d "$STATE_DIR/.extract.XXXXXX") || return 1
+  if ( cd "$tmp" && "$ai" --appimage-extract >/dev/null 2>&1 ) && [ -d "$tmp/squashfs-root" ]; then
+    printf '%s' "$tmp"
+    return 0
+  fi
+  rm -rf -- "$tmp"
+  return 1
+}
+
+# One awk pass over every .desktop file: emit kind<TAB>file<TAB>value for the
+# fields we care about. Only absolute Exec/TryExec targets are of interest.
+menu_parse() {
+  local dir
+  for dir in "${MENU_DIRS[@]}"; do
+    [ -d "$dir" ] || continue
+    find "$dir" -maxdepth 1 -type f -name '*.desktop' -print0 |
+      xargs -0 -r awk '
+        function trim(s) { sub(/\r$/, "", s); sub(/^[ \t]*/, "", s); sub(/[ \t]*$/, "", s); return s }
+        function prog(s,  a, n, q, p) {
+          s = trim(s)
+          if (s ~ /^"/) { q = substr(s, 2); p = index(q, "\""); if (p > 0) q = substr(q, 1, p - 1); return q }
+          n = split(s, a, /[ \t]+/); return a[1]
+        }
+        FNR == 1 { insec = 0; got_name = 0 }
+        /^[ \t]*\[/ { insec = ($0 ~ /^[ \t]*\[Desktop Entry\][ \t]*$/); next }
+        !insec { next }
+        /^[ \t]*(Exec|TryExec)[ \t]*=/ {
+          key = $0; sub(/=.*/, "", key); gsub(/[ \t]/, "", key)
+          p = prog(substr($0, index($0, "=") + 1))
+          if (p ~ /^\//) print (key == "Exec" ? "exec" : "tryexec") "\t" FILENAME "\t" p
+          next
+        }
+        /^[ \t]*Icon[ \t]*=/ {
+          i = trim(substr($0, index($0, "=") + 1))
+          if (i ~ /^\//) print "icon\t" FILENAME "\t" i
+          next
+        }
+        /^[ \t]*Name[ \t]*=/ {
+          if (!got_name) { got_name = 1; print "name\t" FILENAME "\t" trim(substr($0, index($0, "=") + 1)) }
+          next
+        }
+      '
+  done
+}
+
+menu_scan() { # fills TARGET_ENTRIES (path -> desktop files), ENTRY_ICON, ENTRY_NAME
+  local kind file val
+  declare -gA TARGET_ENTRIES=() ENTRY_ICON=() ENTRY_NAME=()
+  while IFS=$'\t' read -r kind file val; do
+    [ -n "$file" ] || continue
+    case $kind in
+      exec)    TARGET_ENTRIES[$val]="${TARGET_ENTRIES[$val]:-}$file"$'\n' ;;
+      icon)    ENTRY_ICON[$file]=$val ;;
+      name)    ENTRY_NAME[$file]=$val ;;
+    esac
+  done < <(menu_parse)
+}
+
+entry_lines() { printf '%s' "${1:-}" | grep -c . || true; }
+
+menu_prune() { # desktop file, reason
+  local f=$1 reason=$2 dir=${1%/*}
+  if [ "$DRY_RUN" = 1 ]; then
+    dim "    would remove ${f##*/} ($reason) from ${dir##*/}"
+    return 0
+  fi
+  mkdir -p "$MENU_BACKUP_DIR"
+  mv -f -- "$f" "$MENU_BACKUP_DIR/${dir##*/}-${f##*/}" 2>/dev/null ||
+    { warn "could not remove $f"; return 1; }
+  dim "    removed ${f##*/} ($reason), kept in ${MENU_BACKUP_DIR##*/}"
+  return 0
+}
+
+# Which duplicate to keep: the entry the app maintains itself, because the one
+# named after the file is what integrators delete each time the file changes.
+entry_score() { # file target -> score on stdout
+  local f=$1 target=$2 base s=0 exec
+  base=${target##*/}
+  base=${base%%.*}
+  exeline=$(grep -m1 '^Exec=' -- "$f" 2>/dev/null || true)
+  case $exeline in *'%F'* | *'%f'* | *'%U'* | *'%u'*) s=$((s + 3)) ;; esac
+  grep -qs '^MimeType=' -- "$f" && s=$((s + 2))
+  grep -qs '^GenericName=' -- "$f" && s=$((s + 1))
+  grep -qs '^Keywords=' -- "$f" && s=$((s + 1))
+  grep -qs '^StartupWMClass=' -- "$f" && s=$((s + 1))
+  [ "${f##*/}" = "$base.desktop" ] && s=$((s - 2))
+  printf '%s' "$s"
+}
+
+# Build a missing entry from the .desktop the AppImage ships inside itself.
+menu_integrate() { # appimage path -> 0 when an entry exists afterwards
+  local ai=$1 tmp root df icon iconpath codes='' ver exeline
+  local base=${ai##*/}
+  base=${base%%.*}
+  local target="$DESKTOP_DIR/$base.desktop"
+  [ -e "$target" ] && return 0
+  [ "$DRY_RUN" = 1 ] && { dim "    would add ${target##*/} from the entry inside ${ai##*/}"; return 0; }
+  tmp=$(extract_appimage "$ai") || return 1
+  root=$(readlink -f "$tmp/squashfs-root")   # some runtimes symlink this
+  df=$(find -L "$root" -maxdepth 1 -type f -name '*.desktop' | head -n1)
+  if [ -z "$df" ]; then rm -rf -- "$tmp"; return 1; fi
+  icon=$(find -L "$root" -maxdepth 1 -type f \( -name '*.png' -o -name '*.svg' -o -name '*.xpm' \) | head -n1)
+  mkdir -p "$DESKTOP_DIR" "$HOME/.local/share/icons"
+  iconpath=''
+  if [ -n "$icon" ]; then
+    iconpath="$HOME/.local/share/icons/${icon##*/}"
+    cp -- "$icon" "$iconpath" 2>/dev/null || iconpath=''
+  fi
+  ver=$(parse_version "$ai")
+  exeline=$(grep -m1 '^Exec=' -- "$df" 2>/dev/null || true)
+  case $exeline in
+    *'%U'* | *'%u'*) codes=' %U' ;;
+    *'%F'* | *'%f'*) codes=' %F' ;;
+  esac
+  AI="$ai" ICONPATH="$iconpath" CODES="$codes" BASE="$base" VER="$ver" awk '
+    BEGIN { insec = 0 }
+    /^[ \t]*\[/ { insec = ($0 ~ /^[ \t]*\[Desktop Entry\][ \t]*$/); print; next }
+    !insec { print; next }
+    /^[ \t]*Type[ \t]*=/    { seen["type"] = 1; print "Type=Application"; next }
+    /^[ \t]*Exec[ \t]*=/    { if (!seen["exec"]) { print "Exec=\"" ENVIRON["AI"] "\"" ENVIRON["CODES"]; seen["exec"] = 1 } next }
+    /^[ \t]*TryExec[ \t]*=/ { seen["try"] = 1; print "TryExec=" ENVIRON["AI"]; next }
+    /^[ \t]*Icon[ \t]*=/    { seen["icon"] = 1; if (ENVIRON["ICONPATH"] != "") { print "Icon=" ENVIRON["ICONPATH"]; next } print; next }
+    /^[ \t]*Name[ \t]*=/    { seen["name"] = 1; print; next }
+    /^[ \t]*X-AppImage-Version[ \t]*=/ {
+      seen["ver"] = 1
+      if (ENVIRON["VER"] != "") print "X-AppImage-Version=" ENVIRON["VER"]; else print
+      next
+    }
+    { print }
+    END {
+      if (!seen["name"]) print "Name=" ENVIRON["BASE"]
+      if (!seen["type"]) print "Type=Application"
+      if (!seen["exec"]) print "Exec=\"" ENVIRON["AI"] "\"" ENVIRON["CODES"]
+      if (!seen["try"]) print "TryExec=" ENVIRON["AI"]
+      if (!seen["icon"] && ENVIRON["ICONPATH"] != "") print "Icon=" ENVIRON["ICONPATH"]
+      if (!seen["ver"] && ENVIRON["VER"] != "") print "X-AppImage-Version=" ENVIRON["VER"]
+    }
+  ' "$df" >"$target" && dim "    added ${target##*/} for ${ai##*/}"
+  rm -rf -- "$tmp"
+  [ -e "$target" ]
+}
+
+# Restore an icon an entry points at but that no longer exists on disk.
+menu_fix_icon() { # desktop file, icon path, appimage path
+  local f=$1 icon=$2 ai=$3 base tmp root found
+  [ "$DRY_RUN" = 1 ] && { dim "    would restore ${icon##*/} for ${f##*/}"; return 0; }
+  [ -f "$ai" ] || return 1
+  base=${ai##*/}
+  tmp=$(extract_appimage "$ai") || return 1
+  root=$(readlink -f "$tmp/squashfs-root")
+  found=$(find -L "$root" -maxdepth 1 -type f -name "${icon##*/}" | head -n1)
+  [ -n "$found" ] || found=$(find -L "$root" -maxdepth 1 -type f \( -name '*.png' -o -name '*.svg' \) | head -n1)
+  if [ -n "$found" ]; then
+    mkdir -p "$(dirname "$icon")"
+    cp -- "$found" "$icon" && dim "    restored ${icon##*/} for ${f##*/}"
+  fi
+  rm -rf -- "$tmp"
+  [ -n "$found" ]
+}
+
+menu_settle() { # give a background integrator a moment to finish its work
+  local waited=0
+  pgrep -f 'appimage-(kit|d|integrator)' >/dev/null 2>&1 || return 0
+  while [ "$waited" -lt 30 ] &&
+    pgrep -f 'appimage-integrator-(extract|cleanup|downloaded)|appimagekit|appimaged' >/dev/null 2>&1; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  [ "$waited" -gt 0 ] && dim "  waited ${waited}s for the AppImage integrator to finish"
+  return 0
+}
+
+# Prints the menu report and sets n_menu (problems found).
+menu_check() {
+  local installed=("$APP_DIR"/*.AppImage) f target ent list keep best score s cnt first
+  MENU_DIRS=("$DESKTOP_DIR")
+  [ -d "$AUTOSTART_DIR" ] && MENU_DIRS+=("$AUTOSTART_DIR")
+  MENU_BACKUP_DIR="$STATE_DIR/backups/menu-$RUN_ID"
+  n_menu_missing=0 n_menu_stale=0 n_menu_dup=0 n_menu_icon=0
+  declare -A drop=() icon_for=()
+
+  menu_settle
+  menu_scan
+
+  for f in "${installed[@]}"; do
+    cnt=$(entry_lines "${TARGET_ENTRIES[$f]:-}")
+    if [ "$cnt" -eq 0 ]; then
+      n_menu_missing=$((n_menu_missing + 1))
+      printf '%s%s%s no launch entry for %s\n' "$C_YEL" '•' "$C_RST" "${f##*/}"
+    elif [ "$cnt" -gt 1 ]; then
+      n_menu_dup=$((n_menu_dup + 1))
+      keep='' best='' list=''
+      while IFS= read -r ent; do
+        [ -n "$ent" ] || continue
+        s=$(entry_score "$ent" "$f")
+        if [ -z "$keep" ] || [ "$s" -gt "$best" ]; then keep=$ent best=$s; fi
+      done < <(printf '%s' "${TARGET_ENTRIES[$f]}")
+      while IFS= read -r ent; do
+        [ -n "$ent" ] && list="${list:+$list, }${ent##*/}"
+      done < <(printf '%s' "${TARGET_ENTRIES[$f]}")
+      printf '%s%s%s %s has %s entries (%s) — keeping %s\n' \
+        "$C_YEL" '•' "$C_RST" "${f##*/}" "$cnt" "$list" "${keep##*/}"
+      while IFS= read -r ent; do
+        [ -n "$ent" ] && [ "$ent" != "$keep" ] && drop[$ent]="${f##*/}"
+      done < <(printf '%s' "${TARGET_ENTRIES[$f]}")
+    fi
+  done
+
+  for target in "${!TARGET_ENTRIES[@]}"; do
+    case $target in
+      "$APP_DIR"/*)
+        [ -e "$target" ] && continue
+        cnt=$(entry_lines "${TARGET_ENTRIES[$target]}")
+        n_menu_stale=$((n_menu_stale + cnt))
+        while IFS= read -r ent; do
+          [ -n "$ent" ] && drop[$ent]="points at ${target##*/}, which is gone"
+        done < <(printf '%s' "${TARGET_ENTRIES[$target]}")
+        ;;
+    esac
+  done
+  if [ "$n_menu_stale" -gt 0 ]; then
+    printf '%s%s%s %s launch entries point at files that are no longer there\n' \
+      "$C_YEL" '•' "$C_RST" "$n_menu_stale"
+  fi
+
+  for f in "${!ENTRY_ICON[@]}"; do
+    [ -e "${ENTRY_ICON[$f]}" ] && continue
+    target=''
+    first=$(menu_entry_target "$f")
+    [ -n "$first" ] && [ -e "$first" ] && target=$first
+    [ -n "$target" ] || continue
+    n_menu_icon=$((n_menu_icon + 1))
+    printf '%s%s%s %s has a missing icon (%s)\n' "$C_YEL" '•' "$C_RST" "${f##*/}" "${ENTRY_ICON[$f]##*/}"
+    icon_for[$f]=$target
+  done
+
+  n_menu=$((n_menu_missing + n_menu_stale + n_menu_dup + n_menu_icon))
+  if [ "$n_menu" -eq 0 ]; then
+    ok "launch menu matches ${#installed[@]} AppImages"
+    return 0
+  fi
+
+  if [ "$FIX_MENU" != 1 ]; then
+    dim "  repair with: $PROG --fix-menu"
+    return 0
+  fi
+
+  for ent in "${!drop[@]}"; do
+    menu_prune "$ent" "${drop[$ent]}"
+  done
+  if [ "$n_menu_missing" -gt 0 ]; then
+    for f in "${installed[@]}"; do
+      [ "$(entry_lines "${TARGET_ENTRIES[$f]:-}")" -eq 0 ] && menu_integrate "$f"
+    done
+  fi
+  if [ "$n_menu_icon" -gt 0 ]; then
+    for f in "${!icon_for[@]}"; do menu_fix_icon "$f" "${ENTRY_ICON[$f]}" "${icon_for[$f]}"; done
+  fi
+  if [ "$DRY_RUN" != 1 ] && [ ${#drop[@]} -gt 0 ] && [ -d "$DESKTOP_DIR" ]; then
+    command -v update-desktop-database >/dev/null 2>&1 &&
+      update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1
+  fi
+
+  if [ "$DRY_RUN" != 1 ]; then
+    menu_scan
+    local left=0 f2 cnt t2
+    installed=("$APP_DIR"/*.AppImage)
+    for f2 in "${installed[@]}"; do
+      cnt=$(entry_lines "${TARGET_ENTRIES[$f2]:-}")
+      [ "$cnt" -ge 1 ] || left=$((left + 1))
+      [ "$cnt" -le 1 ] || left=$((left + 1))
+    done
+    for t2 in "${!TARGET_ENTRIES[@]}"; do
+      case $t2 in "$APP_DIR"/*) [ -e "$t2" ] || left=$((left + 1)) ;; esac
+    done
+    for f2 in "${!ENTRY_ICON[@]}"; do
+      [ -e "${ENTRY_ICON[$f2]}" ] && continue
+      t2=$(menu_entry_target "$f2")
+      [ -n "$t2" ] && [ -e "$t2" ] && left=$((left + 1))
+    done
+    n_menu=$left
+    if [ "$left" -eq 0 ]; then ok "launch menu now matches ${#installed[@]} AppImages";
+    else warn "$left menu problem(s) still remain"; fi
+  fi
+  return 0
+}
+
+# The Exec target of one .desktop file (absolute, first one found).
+menu_entry_target() {
+  local f=$1
+  awk '
+    /^[ \t]*\[Desktop Entry\][ \t]*$/ { insec = 1; next }
+    /^[ \t]*\[/ { insec = 0; next }
+    insec && /^[ \t]*Exec[ \t]*=/ {
+      s = substr($0, index($0, "=") + 1); sub(/^[ \t]*/, "", s)
+      if (s ~ /^"/) { sub(/^"/, "", s); sub(/".*/, "", s) } else { sub(/[ \t].*/, "", s) }
+      if (s ~ /^\//) { print s; exit }
+    }
+  ' "$f" 2>/dev/null
+}
+
 # ---------------------------------------------------------------- entry
 
 while [ $# -gt 0 ]; do
@@ -669,6 +1000,8 @@ while [ $# -gt 0 ]; do
     --keep)         KEEP_BACKUPS=${2:-2}; shift 2 ;;
     --notify)       NOTIFY=1; shift ;;
     --desktop-dir)  DESKTOP_DIR=${2:-}; shift 2 ;;
+    --no-menu-check) MENU_CHECK=0; shift ;;
+    --fix-menu)     FIX_MENU=1; shift ;;
     -v|--verbose)   VERBOSE=1; shift ;;
     -h|--help)      usage; exit 0 ;;
     --version)      echo "$PROG $VERSION"; exit 0 ;;
@@ -749,10 +1082,32 @@ if [ "${#attention[@]}" -gt 0 ]; then
   for line in "${attention[@]}"; do dim "  · $line"; done
 fi
 
-if [ "$DO_BACKUP" = 1 ] && [ -d "$STATE_DIR/backups" ]; then
-  mapfile -t old_runs < <(find "$STATE_DIR/backups" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | tail -n +$((KEEP_BACKUPS + 1)))
+# ---------------------------------------------------------------- menu check
+
+if [ "$MENU_CHECK" = 1 ]; then
+  say ''
+  say "Launch menu (${DESKTOP_DIR/#$HOME/\~})"
+  if [ ! -d "$DESKTOP_DIR" ]; then
+    dim "  no such folder: $DESKTOP_DIR"
+  else
+    menu_check
+  fi
+fi
+
+prune_old() { # name pattern -> drop all but the newest $KEEP_BACKUPS runs
+  local old_runs run
+  mapfile -t old_runs < <(
+    find "$STATE_DIR/backups" -mindepth 1 -maxdepth 1 -type d -name "$1" -printf '%f\n' |
+      sort -r | tail -n +$((KEEP_BACKUPS + 1))
+  )
   for run in "${old_runs[@]}"; do rm -rf -- "$STATE_DIR/backups/$run"; done
+}
+if [ -d "$STATE_DIR/backups" ]; then
+  [ "$DO_BACKUP" = 1 ] && prune_old '[0-9]*'
+  prune_old 'menu-*'
   [ -d "$BACKUP_DIR" ] && dim "Backups: $BACKUP_DIR"
+  [ -n "${MENU_BACKUP_DIR:-}" ] && [ -d "$MENU_BACKUP_DIR" ] &&
+    dim "Menu entries removed: $MENU_BACKUP_DIR"
 fi
 
 if [ "$NOTIFY" = 1 ]; then
@@ -761,6 +1116,9 @@ if [ "$NOTIFY" = 1 ]; then
     msg="$n_would AppImage update(s) available"
   elif [ "$n_updated" -gt 0 ] || [ "$n_renamed" -gt 0 ]; then
     msg="$n_updated updated, $n_renamed renamed"
+  fi
+  if [ "$MENU_CHECK" = 1 ] && [ "$FIX_MENU" != 1 ] && [ "$n_menu" -gt 0 ]; then
+    msg="${msg:+$msg · }$n_menu launch menu problem(s)"
   fi
   if [ -n "$msg" ]; then
     if command -v omarchy-notification-send >/dev/null 2>&1; then
@@ -772,5 +1130,6 @@ if [ "$NOTIFY" = 1 ]; then
 fi
 
 if [ "$n_failed" -gt 0 ]; then exit 1; fi
+if [ "$n_menu" -gt 0 ]; then exit 1; fi
 if [ "$DRY_RUN" = 1 ] && [ "$n_would" -gt 0 ]; then exit 1; fi
 exit 0
