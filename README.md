@@ -184,8 +184,18 @@ somewhere else — for `appimage-integrator`, set `watch_directory` in
 
 ## Notes and limits
 
-- **No zsync deltas.** Downloads are full assets. Slower than `appimagetool
-  --update`, far more predictable.
+- **No zsync deltas.** Downloads are full assets. `AppImageUpdate` and its CLI
+  `appimageupdatetool` ([AppImageCommunity/AppImageUpdate][]) download only the
+  changed blocks, which is much lighter on the bandwidth when upstream ships a
+  `.zsync` file — worth using for a single big app. This script deliberately
+  re-downloads the whole file: upstreams frequently forget to regenerate the
+  `.zsync` next to a new asset, and a full download that is checked against the
+  published digest either matches or fails loudly, whereas a delta can quietly
+  produce a file that runs but is not the release. (For the record:
+  `appimagetool` has no update mode at all — its `-u` only embeds update
+  information when *building* an AppImage.)
+
+[AppImageCommunity/AppImageUpdate]: https://github.com/AppImageCommunity/AppImageUpdate
 - **Files with no metadata and no mapping are reported, never guessed.** If the
   vendor has no machine-readable "latest" link, add a `url|` line or update it
   by hand. LightBurn is a good example of this: its releases live in
