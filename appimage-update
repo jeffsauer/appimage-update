@@ -1,0 +1,776 @@
+#!/usr/bin/env bash
+#
+# appimage-update — keep a folder of AppImages current, and keep their names honest.
+# SPDX-License-Identifier: MIT
+#
+# How it works
+#   * Reads the update information AppImages embed in their .upd_info ELF section
+#     (gh-releases-zsync|owner|repo|channel|glob, or zsync|url). That is the
+#     preferred source; a mapping in ~/.config/appimage-updater/repos.conf or the
+#     built-in map is used instead when that metadata stops answering.
+#   * Apps with no metadata at all are only handled by those mappings.
+#   * Asks GitHub for the release the channel points at, picks the asset for this
+#     architecture, and compares size + SHA-256 (GitHub publishes asset digests).
+#   * Downloads to a .part file in the same folder, verifies it, keeps a backup,
+#     then swaps it in atomically.
+#   * Renames a file to the upstream asset name when the content is identical and
+#     only the name is wrong, and rewrites .desktop Exec paths and symlinks so
+#     launchers keep working.
+#
+set -uo pipefail
+
+VERSION="1.0.0"
+PROG="${0##*/}"
+
+APP_DIR="${APPIMAGE_DIR:-$HOME/Applications}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/appimage-updater"
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/appimage-updater/repos.conf"
+DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ARCH_TAG="$(uname -m)"
+
+DRY_RUN=0
+RENAME_ONLY=0
+DO_RENAME=1
+DO_BACKUP=1
+FORCE=0
+NOTIFY=0
+VERBOSE=0
+KEEP_BACKUPS=2
+
+n_updated=0 n_renamed=0 n_current=0 n_skipped=0 n_failed=0 n_would=0
+RESULTS=()
+declare -A RELEASE_CACHE=()
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RED=$'\e[31m' C_GRN=$'\e[32m' C_YEL=$'\e[33m' C_BLU=$'\e[34m' C_DIM=$'\e[2m' C_RST=$'\e[0m'
+else
+  C_RED='' C_GRN='' C_YEL='' C_BLU='' C_DIM='' C_RST=''
+fi
+
+say()  { printf '%s\n' "$*"; }
+dim()  { printf '%s%s%s\n' "$C_DIM" "$*" "$C_RST"; }
+ok()   { printf '%s%s%s %s\n' "$C_GRN" "✓" "$C_RST" "$*"; }
+info() { printf '%s%s%s %s\n' "$C_BLU" "•" "$C_RST" "$*"; }
+warn() { printf '%s%s%s %s\n' "$C_YEL" "!" "$C_RST" "$*" >&2; }
+err()  { printf '%s%s%s %s\n' "$C_RED" "✗" "$C_RST" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — update and normalize AppImages
+
+Usage: $PROG [options]
+
+Options:
+  -d, --dir DIR      Folder with AppImages (default: \$APPIMAGE_DIR or ~/Applications)
+  -c, --check        Report only; exit 1 when something is outdated
+  -n, --dry-run      Show what would happen, change nothing
+      --rename-only  Only fix filenames, never download
+      --no-rename    Update in place, keep the current filenames
+      --force        Re-download even when the file looks current
+      --no-backup    Do not keep copies of replaced files
+      --keep N       Number of backup runs to keep (default: $KEEP_BACKUPS)
+      --notify       Send a desktop notification with the summary
+      --desktop-dir DIR
+                     Where .desktop files live (default: ~/.local/share/applications)
+  -v, --verbose      Show API and download details
+  -h, --help         This help
+      --version      Print version
+
+Update sources, in order of precedence:
+  1. The AppImage's embedded .upd_info section (gh-releases-zsync / zsync)
+  2. $CONFIG_FILE, one entry per line:
+       <filename glob>|<owner/repo>|<asset glob>|<channel>
+     e.g.  audacity-*.AppImage|audacity/audacity|audacity-linux-*-x86_64.AppImage|latest
+     or, for a vendor download link:
+       <filename glob>|url|<download url>
+     e.g.  DevsFTP-*.AppImage|url|https://devsftp.com/download/download.php?file=linux-appimage
+  3. Built-in mappings for the apps found on this machine
+
+If an AppImage's embedded source stops answering, a mapping from 2 or 3 is
+tried for it once.
+
+Files are verified against GitHub's SHA-256 digest when available, and replaced
+atomically. Renames also update matching .desktop entries and symlinks.
+
+Exit status: 0 success, 1 failure, or with --check, 1 when updates are available.
+EOF
+}
+
+# ---------------------------------------------------------------- utilities
+
+sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
+
+# Pull the update information out of the ELF section AppImage tooling writes.
+# readelf only reads the file; never use objcopy here, it rewrites the input.
+read_updinfo() {
+  local f=$1 hex
+  command -v readelf >/dev/null 2>&1 || return 0
+  hex=$(readelf -x .upd_info -- "$f" 2>/dev/null |
+    awk '/0x[0-9a-fA-F]+/ {printf "%s%s%s%s", $2, $3, $4, $5}')
+  [[ -z $hex ]] && return 0
+  printf '%s' "$hex" | perl -pe 's/([0-9a-fA-F]{2})/chr hex $1/ge' | tr -d '\0\n'
+}
+
+# First dotted version in a name, ignoring architecture and build timestamps.
+parse_version() {
+  local s=${1##*/}
+  s=${s%.AppImage}
+  s=${s%.zsync}
+  s=$(printf '%s' "$s" | sed -E 's/(x86_64|amd64|aarch64|arm64|i686|armhf|riscv64|ppc64le|s390x|linux64|ubu[0-9]+|linux|macos|windows|pgo)//Ig')
+  s=$(printf '%s' "$s" | sed -E 's/[0-9]{14}//g')
+  printf '%s\n' "$s" | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1 || true
+}
+
+norm_ver() {
+  printf '%s' "$1" | sed -E 's/^[vV]//; s/(^|[.-])0+([0-9])/\1\2/g'
+}
+
+# -1, 0 or 1
+ver_cmp() {
+  local a b
+  a=$(norm_ver "$1")
+  b=$(norm_ver "$2")
+  if [ "$a" = "$b" ]; then echo 0; return; fi
+  if [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n1)" = "$a" ]; then
+    echo -1
+  else
+    echo 1
+  fi
+}
+
+arch_ok() {
+  local n=$1
+  case $ARCH_TAG in
+    x86_64|amd64)  [[ $n =~ (aarch64|arm64|armhf|armv7|i686|riscv64|ppc64le|s390x) ]] && return 1 ;;
+    aarch64|arm64) [[ $n =~ (x86_64|amd64|i686|riscv64|ppc64le|s390x) ]] && return 1 ;;
+  esac
+  return 0
+}
+
+is_appimage() {
+  local f=$1
+  [ -s "$f" ] || return 1
+  [ "$(head -c 4 -- "$f" 2>/dev/null)" = $'\x7fELF' ] || return 1
+  [ "$(stat -c %s -- "$f")" -gt 1048576 ]
+}
+
+# ---------------------------------------------------------------- sources
+
+config_lookup() { # basename -> "owner/repo|asset-glob|channel"
+  local base=$1 line pat repo glob channel
+  [ -r "$CONFIG_FILE" ] || return 1
+  while IFS='|' read -r pat repo glob channel; do
+    [[ -z ${pat:-} || $pat == \#* ]] && continue
+    if [[ $base == $pat ]]; then
+      printf '%s|%s|%s' "$repo" "${glob:-*.AppImage}" "${channel:-latest}"
+      return 0
+    fi
+  done < "$CONFIG_FILE"
+  return 1
+}
+
+# Apps whose AppImages do not embed update information. Verified 2026-11-29.
+known_repo() {
+  case $1 in
+    audacity-*.AppImage)       echo "audacity/audacity|audacity-linux-*-x86_64.AppImage|latest" ;;
+    BambuStudio_*.AppImage)    echo "bambulab/BambuStudio|BambuStudio_ubu24-*.AppImage|latest" ;;
+    OpenShot-*.AppImage)       echo "OpenShot/openshot-qt|OpenShot-*-x86_64.AppImage|latest" ;;
+    Rayforge-*.AppImage)       echo "barebaric/rayforge|Rayforge-*-x86_64.AppImage|latest" ;;
+    zapfast-*.AppImage)        echo "crmne/zapfast|zapfast-*-x86_64.AppImage|latest" ;;
+    Mod3_Solitaire-*.AppImage) echo "jeffsauer/mod3_solitaire|Mod3_Solitaire-*-x86_64.AppImage|latest" ;;
+    eglantine-*.AppImage)      echo "Eglantine-Community/Eglantine|eglantine-linux-*-x86_64.AppImage|latest" ;;
+    lichii-*.AppImage)         echo "zortos293/Lichii|lichii-linux-*-x86_64.AppImage|latest" ;;
+    OpenBurn-*.AppImage)       echo "SJLS27/openburn|OpenBurn-*.AppImage|latest" ;;
+    DevsFTP-*.AppImage)        echo "url|https://devsftp.com/download/download.php?file=linux-appimage" ;;
+    UpNote*.AppImage)          echo "url|https://download.getupnote.com/app/UpNote.AppImage" ;;
+    # The self-update metadata points at git.notrexed.dev, which is often down;
+    # this is the same build on its GitHub mirror, used only as a fallback.
+    Hookshot-*.AppImage)       echo "ItsNotRexed/Hookshot|Hookshot-*-x86_64.AppImage|latest" ;;
+    # LightBurn publishes releases in per-version directories with no
+    # machine-readable "latest" link, so it has to stay manual:
+    #   LightBurn-*.AppImage|url|https://release.lightburnsoftware.com/LightBurn/Release/LightBurn-v1.7.08/LightBurn-Linux64-v1.7.08.AppImage
+    LightBurn-*.AppImage)      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- github
+
+GH_OK=0
+command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 && GH_OK=1
+
+gh_json() {
+  local path=$1
+  if [ "$GH_OK" = 1 ]; then
+    gh api -H 'Accept: application/vnd.github+json' "$path" 2>/dev/null
+  elif [ -n "${GITHUB_TOKEN:-}" ]; then
+    curl -fsSL --max-time 30 \
+      -H "Authorization: Bearer $GITHUB_TOKEN" \
+      -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com$path" 2>/dev/null
+  else
+    curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com$path" 2>/dev/null
+  fi
+}
+
+resolve_release() { # owner repo channel -> release json
+  local owner=$1 repo=$2 channel=$3 key="$1/$2@$3" json=''
+  if [ -n "${RELEASE_CACHE[$key]:-}" ]; then
+    printf '%s' "${RELEASE_CACHE[$key]}"
+    return 0
+  fi
+  case $channel in
+    latest)     json=$(gh_json "/repos/$owner/$repo/releases/latest") ;;
+    latest-all) json=$(gh_json "/repos/$owner/$repo/releases?per_page=10" | jq -c 'map(select(.draft|not)) | .[0] // empty' 2>/dev/null) ;;
+    *)          json=$(gh_json "/repos/$owner/$repo/releases/tags/$channel") ;;
+  esac
+  [[ -z $json || $json == null ]] && return 1
+  jq -e '.tag_name' >/dev/null 2>&1 <<<"$json" || return 1
+  RELEASE_CACHE[$key]=$json
+  printf '%s' "$json"
+}
+
+assets_tsv() {
+  jq -r '.assets[]
+         | select(.name | endswith(".AppImage"))
+         | [.name, (.size|tostring), (.digest // ""), .browser_download_url]
+         | @tsv' <<<"$1" 2>/dev/null
+}
+
+pick_asset() { # release-json glob local-name -> "name|size|digest|url"
+  local rel=$1 glob=$2 local=$3 name size digest url best=''
+  while IFS=$'\t' read -r name size digest url; do
+    [ -n "$name" ] || continue
+    arch_ok "$name" || continue
+    if [ "$name" = "$local" ]; then
+      best="$name|$size|$digest|$url"
+      break
+    fi
+    if [ -z "$best" ] && [[ $name == $glob ]]; then
+      best="$name|$size|$digest|$url"
+    fi
+  done < <(assets_tsv "$rel")
+  printf '%s' "$best"
+}
+
+# ---------------------------------------------------------------- actions
+
+backup_file() {
+  [ "$DO_BACKUP" = 1 ] || return 0
+  mkdir -p "$BACKUP_DIR"
+  cp -p --reflink=auto -- "$1" "$BACKUP_DIR/${1##*/}" 2>/dev/null ||
+    cp -p -- "$1" "$BACKUP_DIR/${1##*/}" || { warn "could not back up ${1##*/}"; return 1; }
+  return 0
+}
+
+collect_links() { # old path -> newline separated symlinks pointing at it
+  local old=$1 dir link target
+  for dir in "$APP_DIR" "$HOME/.local/bin"; do
+    [ -d "$dir" ] || continue
+    for link in "$dir"/*; do
+      [ -L "$link" ] || continue
+      target=$(readlink -f -- "$link" 2>/dev/null) || continue
+      [ "$target" = "$old" ] && printf '%s\n' "$link"
+    done
+  done
+}
+
+retarget_links() { # newline-list newpath
+  local links=$1 new=$2 link
+  [ -n "$links" ] || return 0
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    ln -sfn -- "$new" "$link" && dim "  ↳ symlink ${link##*/} → ${new##*/}"
+  done <<<"$links"
+}
+
+rewrite_launchers() { # old-path new-path
+  local old=$1 new=$2 f count=0
+  [ "$old" = "$new" ] && return 0
+  [ -d "$DESKTOP_DIR" ] || return 0
+  while IFS= read -r f; do
+    OLD="$old" NEW="$new" perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$f"
+    count=$((count + 1))
+    dim "  ↳ ${f##*/} now points at ${new##*/}"
+  done < <(grep -rlF --include='*.desktop' -- "$old" "$DESKTOP_DIR" 2>/dev/null || true)
+  [ "$count" -gt 0 ] && command -v update-desktop-database >/dev/null 2>&1 &&
+    update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1
+  return 0
+}
+
+download() { # url dest
+  local url=$1 dest=$2
+  local args=(-fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$dest")
+  if [ -t 2 ]; then args+=(-#); else args+=(-sS); fi
+  curl "${args[@]}" -- "$url"
+}
+
+# ---------------------------------------------------------------- direct urls
+
+last_header_block() { awk 'BEGIN{RS="";FS="\n"} {blk=$0} END{print blk}'; }
+
+state_get() { # url -> "etag<TAB>size"
+  [ -r "$STATE_DIR/direct-urls.tsv" ] || return 1
+  awk -F'\t' -v u="$1" '$1==u {print $2"\t"$3; found=1} END{exit !found}' \
+    "$STATE_DIR/direct-urls.tsv"
+}
+
+state_set() { # url etag size
+  local tmp
+  tmp=$(mktemp "$STATE_DIR/.direct.XXXXXX") || return 1
+  if [ -r "$STATE_DIR/direct-urls.tsv" ]; then
+    awk -F'\t' -v u="$1" '$1!=u' "$STATE_DIR/direct-urls.tsv" >"$tmp"
+  fi
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>"$tmp"
+  mv -f -- "$tmp" "$STATE_DIR/direct-urls.tsv"
+}
+
+process_direct() { # file url
+  local file=$1 url=${2%.zsync} base=${1##*/}
+  local raw final rsize retag stored final_url remote_base canonical
+  LAST_FAIL=''
+  raw=$(curl -fsSIL --max-time 25 -D - -o /dev/null -w '\nFINALURL:%{url_effective}\n' -- "$url" 2>/dev/null) || {
+    record "$base" "unreachable" "upstream did not answer"
+    n_skipped=$((n_skipped + 1))
+    LAST_FAIL=nodata
+    warn "$base — upstream unreachable ($url)"
+    return 1
+  }
+  final_url=$(printf '%s\n' "$raw" | sed -n 's/^FINALURL://p' | tail -n1)
+  final=$(printf '%s\n' "$raw" | sed '/^FINALURL:/d' | last_header_block)
+  rsize=$(printf '%s\n' "$final" | tr -d '\r' | grep -i '^content-length:' | tail -n1 | awk '{print $2}')
+  retag=$(printf '%s\n' "$final" | tr -d '\r' | grep -i '^etag:' | tail -n1 | cut -d' ' -f2-)
+  if [ -z "$rsize" ]; then
+    record "$base" "unreachable" "no content-length from upstream"
+    n_skipped=$((n_skipped + 1))
+    LAST_FAIL=nodata
+    warn "$base — upstream gave no size"
+    return 1
+  fi
+
+  # A redirect often lands on a versioned file name; adopt it when it is one.
+  canonical=$base
+  remote_base=${final_url%%\?*}
+  remote_base=${remote_base##*/}
+  if [ "$remote_base" != "$base" ] && [ -n "$(parse_version "$remote_base")" ] &&
+     [[ $remote_base != *latest* ]]; then
+    canonical=$remote_base
+  fi
+
+  local lsize etag_stored='' size_stored=''
+  lsize=$(stat -c %s -- "$file")
+  if stored=$(state_get "$url"); then
+    etag_stored=${stored%%$'\t'*}
+    size_stored=${stored##*$'\t'}
+  fi
+
+  local changed=0
+  [ "$rsize" != "$lsize" ] && changed=1
+  if [ "$changed" = 0 ] && [ -n "$etag_stored" ] && [ "$etag_stored" != "$retag" ]; then
+    changed=1
+  fi
+
+  if [ "$changed" = 0 ]; then
+    state_set "$url" "$retag" "$rsize"
+    if [ "$canonical" != "$base" ] && [ "$DO_RENAME" = 1 ]; then
+      if [ "$DRY_RUN" = 1 ]; then
+        record "$base" "would rename" "$base → $canonical"
+        n_would=$((n_would + 1))
+        info "$base — would rename to $canonical"
+        return 0
+      fi
+      local links
+      links=$(collect_links "$file")
+      if [ -e "$APP_DIR/$canonical" ]; then
+        record "$base" "error" "$canonical already exists"
+        n_failed=$((n_failed + 1))
+        return 1
+      fi
+      mv -n -- "$file" "$APP_DIR/$canonical" || {
+        record "$base" "error" "rename failed"
+        n_failed=$((n_failed + 1))
+        return 1
+      }
+      retarget_links "$links" "$APP_DIR/$canonical"
+      rewrite_launchers "$file" "$APP_DIR/$canonical"
+      record "$base" "renamed" "$base → $canonical"
+      n_renamed=$((n_renamed + 1))
+      ok "$base → $canonical (same content, name fixed)"
+      return 0
+    fi
+    record "$base" "up to date" "no version published upstream"
+    n_current=$((n_current + 1))
+    dim "  = $base — up to date (upstream publishes no version)"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" = 1 ]; then
+    if [ "$canonical" != "$base" ]; then
+      record "$base" "would update" "$base → $canonical"
+      info "$base — would update to $canonical"
+    else
+      record "$base" "would update" "same filename, content changed upstream"
+      info "$base — would update in place (upstream publishes no version)"
+    fi
+    n_would=$((n_would + 1))
+    return 0
+  fi
+
+  local tmp="$APP_DIR/.${canonical}.part.$$"
+  download "$url" "$tmp" || { rm -f -- "$tmp"; record "$base" "error" "download failed"; n_failed=$((n_failed + 1)); err "$base — download failed"; return 1; }
+  if ! is_appimage "$tmp"; then
+    rm -f -- "$tmp"
+    record "$base" "error" "downloaded file is not an AppImage"
+    n_failed=$((n_failed + 1))
+    err "$base — downloaded file is not an AppImage"
+    return 1
+  fi
+  chmod 755 -- "$tmp"
+  local links
+  links=$(collect_links "$file")
+  backup_file "$file" || true
+  mv -f -- "$tmp" "$APP_DIR/$canonical" || { rm -f -- "$tmp"; record "$base" "error" "replace failed"; n_failed=$((n_failed + 1)); return 1; }
+  [ "$canonical" != "$base" ] && rm -f -- "$file"
+  retarget_links "$links" "$APP_DIR/$canonical"
+  rewrite_launchers "$file" "$APP_DIR/$canonical"
+  state_set "$url" "$retag" "$rsize"
+  record "$base" "updated" "${canonical}"
+  n_updated=$((n_updated + 1))
+  ok "$base → $canonical (updated)"
+}
+
+# ---------------------------------------------------------------- main flow
+
+record() { RESULTS+=("$1"$'\t'"$2"$'\t'"$3"); }
+
+process_github() { # file owner repo channel glob
+  local file=$1 owner=$2 repo=$3 channel=$4 glob=$5 base=${1##*/}
+  local rel tag picked name size digest url lsize lver rver cmp='' digest_match=0
+  local same_name=0 action=''
+  LAST_FAIL=''
+
+  if [ -z "$owner" ] || [ -z "$repo" ]; then
+    record "$base" "no source" "update info has no repository"
+    n_skipped=$((n_skipped + 1))
+    LAST_FAIL=nodata
+    dim "  ? $base — no update source"
+    return 1
+  fi
+
+  rel=$(resolve_release "$owner" "$repo" "$channel") || {
+    record "$base" "error" "no release from $owner/$repo ($channel)"
+    n_failed=$((n_failed + 1))
+    LAST_FAIL=lookup
+    err "$base — cannot read releases for $owner/$repo ($channel)"
+    return 1
+  }
+  tag=$(jq -r '.tag_name // ""' <<<"$rel")
+
+  picked=$(pick_asset "$rel" "$glob" "$base")
+  if [ -z "$picked" ]; then
+    record "$base" "error" "no $ARCH_TAG asset in $tag"
+    n_failed=$((n_failed + 1))
+    LAST_FAIL=lookup
+    err "$base — $tag has no matching $ARCH_TAG asset"
+    return 1
+  fi
+  IFS='|' read -r name size digest url <<<"$picked"
+
+  lsize=$(stat -c %s -- "$file")
+  lver=$(parse_version "$base")
+  rver=$(parse_version "$name")
+  if [ -n "$lver" ] && [ -n "$rver" ]; then cmp=$(ver_cmp "$lver" "$rver"); fi
+  [ "$name" = "$base" ] && same_name=1
+
+  if [ -n "$digest" ] && [ "$size" = "$lsize" ] &&
+     [ "$digest" = "sha256:$(sha256_of "$file")" ]; then
+    digest_match=1
+  fi
+
+  if [ "$same_name" = 1 ] && [ "$size" = "$lsize" ] &&
+     { [ -z "$digest" ] || [ "$digest_match" = 1 ]; }; then
+    action=uptodate
+  elif [ "$digest_match" = 1 ]; then
+    action=rename
+  elif [ "$same_name" = 1 ]; then
+    action=update
+  elif [ "$cmp" = "1" ] && [ "$FORCE" = 0 ]; then
+    action=ahead
+  elif [ "$cmp" = "0" ] && [ "$size" = "$lsize" ]; then
+    action=rename
+  else
+    action=update
+  fi
+
+  [ "$FORCE" = 1 ] && action=update
+
+  case $action in
+    uptodate)
+      record "$base" "up to date" "$tag"
+      n_current=$((n_current + 1))
+      dim "  = $base — up to date ($tag)"
+      ;;
+    ahead)
+      record "$base" "ahead" "local $lver newer than $tag"
+      n_skipped=$((n_skipped + 1))
+      warn "$base — local version $lver is newer than upstream $tag; left alone"
+      ;;
+    rename)
+      if [ "$DO_RENAME" = 0 ]; then
+        record "$base" "up to date" "$tag"
+        n_current=$((n_current + 1))
+        dim "  = $base — content current, filename left as is"
+        return 0
+      fi
+      if [ "$DRY_RUN" = 1 ]; then
+        record "$base" "would rename" "$base → $name"
+        n_would=$((n_would + 1))
+        info "$base — would rename to $name"
+        return 0
+      fi
+      local links
+      links=$(collect_links "$file")
+      if [ -e "$APP_DIR/$name" ]; then
+        record "$base" "error" "$name already exists"
+        n_failed=$((n_failed + 1))
+        err "$base — cannot rename: $name already exists"
+        return 1
+      fi
+      mv -n -- "$file" "$APP_DIR/$name" || {
+        record "$base" "error" "rename failed"
+        n_failed=$((n_failed + 1))
+        return 1
+      }
+      retarget_links "$links" "$APP_DIR/$name"
+      rewrite_launchers "$file" "$APP_DIR/$name"
+      record "$base" "renamed" "$base → $name"
+      n_renamed=$((n_renamed + 1))
+      ok "$base → $name (same content, name fixed)"
+      ;;
+    update)
+      if [ "$RENAME_ONLY" = 1 ]; then
+        record "$base" "skipped" "update available, --rename-only"
+        n_skipped=$((n_skipped + 1))
+        dim "  - $base — $tag available, not downloaded (--rename-only)"
+        return 0
+      fi
+      if [ "$DRY_RUN" = 1 ]; then
+        record "$base" "would update" "${lver:-?} → ${rver:-?} ($tag)"
+        n_would=$((n_would + 1))
+        info "$base — would update to $name (${lver:-?} → ${rver:-$tag})"
+        return 0
+      fi
+      update_file "$file" "$name" "$size" "$digest" "$url" "$lver" "$rver"
+      ;;
+  esac
+}
+
+update_file() { # file newname size digest url lver rver
+  local file=$1 name=$2 size=$3 digest=$4 url=$5 lver=$6 rver=$7
+  local base=${1##*/} newpath="$APP_DIR/$2" tmp links
+  tmp="$APP_DIR/.${name}.part.$$"
+
+  dim "  ↓ $base → $name (${lver:-?} → ${rver:-?})"
+  if ! download "$url" "$tmp"; then
+    rm -f -- "$tmp"
+    record "$base" "error" "download failed"
+    n_failed=$((n_failed + 1))
+    err "$base — download failed"
+    return 1
+  fi
+  if ! is_appimage "$tmp"; then
+    rm -f -- "$tmp"
+    record "$base" "error" "download is not an AppImage"
+    n_failed=$((n_failed + 1))
+    err "$base — download is not an AppImage"
+    return 1
+  fi
+  if [ -n "$digest" ]; then
+    local got="sha256:$(sha256_of "$tmp")"
+    if [ "$got" != "$digest" ]; then
+      rm -f -- "$tmp"
+      record "$base" "error" "checksum mismatch"
+      n_failed=$((n_failed + 1))
+      err "$base — checksum mismatch (got ${got#sha256:}, want ${digest#sha256:})"
+      return 1
+    fi
+  fi
+  chmod 755 -- "$tmp"
+
+  links=$(collect_links "$file")
+  backup_file "$file" || true
+  [ "$newpath" != "$file" ] && [ -e "$newpath" ] && backup_file "$newpath"
+
+  if ! mv -f -- "$tmp" "$newpath"; then
+    rm -f -- "$tmp"
+    record "$base" "error" "replace failed"
+    n_failed=$((n_failed + 1))
+    err "$base — could not move new file into place"
+    return 1
+  fi
+  [ "$newpath" != "$file" ] && rm -f -- "$file"
+
+  retarget_links "$links" "$newpath"
+  rewrite_launchers "$file" "$newpath"
+  record "$base" "updated" "${lver:-?} → ${rver:-?}"
+  n_updated=$((n_updated + 1))
+  ok "$base → $name (${lver:-?} → ${rver:-?})"
+}
+
+# One mapped entry ("<owner/repo>|<asset glob>|<channel>" or "url|<link>")
+# drives either kind of source, so config, the built-in map, and the
+# fallback path all share it.
+dispatch_mapped() { # file mapped-spec
+  local file=$1 spec glob channel
+  IFS='|' read -r spec glob channel <<<"$2"
+  if [ "$spec" = url ]; then
+    process_direct "$file" "$glob"
+    return $?
+  fi
+  process_github "$file" "${spec%%/*}" "${spec#*/}" "${channel:-latest}" "${glob:-*.AppImage}"
+}
+
+LAST_FAIL=''
+
+# An AppImage's own metadata is the first choice, but hosts go down and
+# releases get renamed. When reading it failed (not the download or the
+# rename afterwards), try a mapping for that file once instead, and take
+# back the failure line the dead source left behind.
+try_mapped_instead() { # file failed-spec
+  local file=$1 spec=$2 base=${1##*/} mapped
+  case $LAST_FAIL in lookup | nodata) ;; *) return 0 ;; esac
+  if ! mapped=$(config_lookup "$base") && ! mapped=$(known_repo "$base"); then
+    return 0
+  fi
+  [ "$mapped" = "$spec" ] || [ "${mapped%%|*}" = "$spec" ] && return 0
+  RESULTS=("${RESULTS[@]:0:${#RESULTS[@]}-1}")
+  if [ "$LAST_FAIL" = lookup ]; then
+    n_failed=$((n_failed - 1))
+  else
+    n_skipped=$((n_skipped - 1))
+  fi
+  dim "  ~ $base — its own update metadata did not work, trying a mapped source"
+  dispatch_mapped "$file" "$mapped"
+}
+
+# ---------------------------------------------------------------- entry
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    -d|--dir)       APP_DIR=${2:-}; shift 2 ;;
+    -c|--check)     DRY_RUN=1; shift ;;
+    -n|--dry-run)   DRY_RUN=1; shift ;;
+    --rename-only)  RENAME_ONLY=1; shift ;;
+    --no-rename)    DO_RENAME=0; shift ;;
+    --force)        FORCE=1; shift ;;
+    --no-backup)    DO_BACKUP=0; shift ;;
+    --keep)         KEEP_BACKUPS=${2:-2}; shift 2 ;;
+    --notify)       NOTIFY=1; shift ;;
+    --desktop-dir)  DESKTOP_DIR=${2:-}; shift 2 ;;
+    -v|--verbose)   VERBOSE=1; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    --version)      echo "$PROG $VERSION"; exit 0 ;;
+    *)              die "unknown option: $1 (try --help)" ;;
+  esac
+done
+
+[ -d "$APP_DIR" ] || die "no such folder: $APP_DIR"
+APP_DIR=$(cd "$APP_DIR" && pwd)
+mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+
+exec 9>"$STATE_DIR/lock"
+flock -n 9 || die "another $PROG is already running"
+
+shopt -s nullglob
+files=("$APP_DIR"/*.AppImage)
+[ "${#files[@]}" -gt 0 ] || die "no AppImages in $APP_DIR"
+
+RUN_ID=$(date +%Y%m%d-%H%M%S)
+BACKUP_DIR="$STATE_DIR/backups/$RUN_ID"
+
+say "${C_BLU}$PROG $VERSION${C_RST} — $APP_DIR (${#files[@]} AppImages, $ARCH_TAG)"
+[ "$DRY_RUN" = 1 ] && dim "dry run: nothing will be changed"
+[ "$GH_OK" = 0 ] && dim "gh is not authenticated; using anonymous GitHub API (60 requests/hour)"
+
+for f in "${files[@]}"; do
+  base=${f##*/}
+  upd=$(read_updinfo "$f")
+  if [[ $upd == gh-releases-zsync\|* ]]; then
+    IFS='|' read -r _ owner repo channel glob <<<"$upd"
+    glob=${glob%.zsync}
+    [ -z "${glob:-}" ] && glob='*.AppImage'
+    if ! process_github "$f" "$owner" "$repo" "${channel:-latest}" "$glob"; then
+      try_mapped_instead "$f" "$owner/$repo"
+    fi
+    continue
+  fi
+  if [[ $upd == zsync\|* ]]; then
+    if ! process_direct "$f" "${upd#zsync|}"; then
+      try_mapped_instead "$f" "${upd#zsync|}"
+    fi
+    continue
+  fi
+  mapped=''
+  if mapped=$(config_lookup "$base"); then
+    :
+  elif mapped=$(known_repo "$base"); then
+    :
+  else
+    record "$base" "no source" "no update info; add it to $CONFIG_FILE"
+    n_skipped=$((n_skipped + 1))
+    dim "  ? $base — no update source"
+    continue
+  fi
+  dispatch_mapped "$f" "$mapped"
+done
+
+# ---------------------------------------------------------------- summary
+
+say ''
+printf '%s\n' "${C_DIM}────────────────────────────────────────────────────────────${C_RST}"
+if [ "$DRY_RUN" = 1 ]; then
+  say "$((${#files[@]})) checked · $n_would update(s) available · $n_current current · $n_skipped skipped · $n_failed failed"
+else
+  say "$((${#files[@]})) checked · $n_updated updated · $n_renamed renamed · $n_current current · $n_skipped skipped · $n_failed failed"
+fi
+
+attention=()
+for row in "${RESULTS[@]}"; do
+  IFS=$'\t' read -r rbase rstatus rdetail <<<"$row"
+  case $rstatus in
+    error|unreachable|"no source"|ahead|skipped) attention+=("$rbase — $rstatus: $rdetail") ;;
+  esac
+done
+if [ "${#attention[@]}" -gt 0 ]; then
+  say ''
+  say "Needs attention:"
+  for line in "${attention[@]}"; do dim "  · $line"; done
+fi
+
+if [ "$DO_BACKUP" = 1 ] && [ -d "$STATE_DIR/backups" ]; then
+  mapfile -t old_runs < <(find "$STATE_DIR/backups" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | tail -n +$((KEEP_BACKUPS + 1)))
+  for run in "${old_runs[@]}"; do rm -rf -- "$STATE_DIR/backups/$run"; done
+  [ -d "$BACKUP_DIR" ] && dim "Backups: $BACKUP_DIR"
+fi
+
+if [ "$NOTIFY" = 1 ]; then
+  msg=''
+  if [ "$DRY_RUN" = 1 ] && [ "$n_would" -gt 0 ]; then
+    msg="$n_would AppImage update(s) available"
+  elif [ "$n_updated" -gt 0 ] || [ "$n_renamed" -gt 0 ]; then
+    msg="$n_updated updated, $n_renamed renamed"
+  fi
+  if [ -n "$msg" ]; then
+    if command -v omarchy-notification-send >/dev/null 2>&1; then
+      omarchy-notification-send -a "AppImage Updater" "AppImage Updater" "$msg" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+      notify-send -a "AppImage Updater" "AppImage Updater" "$msg" >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+if [ "$n_failed" -gt 0 ]; then exit 1; fi
+if [ "$DRY_RUN" = 1 ] && [ "$n_would" -gt 0 ]; then exit 1; fi
+exit 0
